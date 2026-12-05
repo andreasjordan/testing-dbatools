@@ -47,4 +47,19 @@ foreach ($sqlInstance in $SqlInstances) {
     }
 }
 
+Write-PSFMessage -Level Host -Message "Disabling the CEIP telemetry services"
+# Setup installs a telemetry service per instance. It takes 40 to 80 MB on the host, also for an instance that is
+# stopped, and no test needs it (2026-12-05: 0.55 GB in the whole lab).
+Invoke-Command -ComputerName $SqlNodes -ArgumentList (, $SqlInstances) -ScriptBlock {
+    param($Instances)
+    foreach ($instance in $Instances) {
+        $serviceName = if ($instance -eq "MSSQLSERVER") { "SQLTELEMETRY" } else { "SQLTELEMETRY`$$instance" }
+        $service = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
+        if ($service) {
+            $service | Stop-Service -Force
+            $service | Set-Service -StartupType Disabled
+        }
+    }
+}
+
 Write-PSFMessage -Level Host -Message 'Finished'

@@ -43,7 +43,9 @@ param (
     # Reverses every run. Needed to resume a reversed run on its own, together with -CommandToStartWith.
     [switch]$ReverseOrder,
     # Seconds between two starts. The run stamp has a resolution of one second and names the result file.
-    [int]$StartGapSeconds = 5
+    [int]$StartGapSeconds = 5,
+    # Passed through to run_tests.ps1 when given: a new process every this many test files, 0 for one process.
+    [int]$RecycleAfter = -1
 )
 
 $ErrorActionPreference = 'Stop'
@@ -149,7 +151,10 @@ $started = foreach ($run in $runs) {
         $arguments += '-NumberOfTestsToTest', $NumberOfTestsToTest
     }
     if ($CommandToStartWith) {
-        $arguments += '-CommandToStartWith', $CommandToStartWith
+        $arguments += "-CommandToStartWith", $CommandToStartWith
+    }
+    if ($RecycleAfter -ge 0) {
+        $arguments += "-RecycleAfter", $RecycleAfter
     }
     foreach ($switchName in 'ContinueOnFailure', 'TestForWarnings', 'SkipEnvironmentTest', 'CheckSleepingConnections') {
         if ((Get-Variable -Name $switchName -ValueOnly)) {

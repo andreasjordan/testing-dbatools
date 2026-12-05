@@ -21,7 +21,16 @@ param(
     # opposite directions they cross once.
     [switch]$ReverseOrder,
     [hashtable]$Config,
-    [switch]$CheckSleepingConnections
+    [switch]$CheckSleepingConnections,
+    # Hands the test files to a new PowerShell process every this many files. The process that runs the tests grows by
+    # 4 to 8 MB of unmanaged memory per file and never gives it back, so a full run in one process peaked at about
+    # 5.8 GB on ADMIN01 (2026-11-25). With a new process per chunk the peak is what one chunk takes, and every chunk
+    # starts with fresh connection pools. This process then only hands out the chunks and writes the first and the
+    # last line of the result file. 0 runs every file in this process, as before.
+    [int]$RecycleAfter = 100,
+    # Set by the run itself for the processes it starts, see RecycleAfter: the file with the chunk of test files and
+    # the settings of the run. Not meant to be passed by hand.
+    [string]$WorkerStateFile
 )
 
 $ErrorActionPreference = 'Stop'
@@ -30,6 +39,19 @@ $githubBase   = 'C:\GitHub'
 
 $dbatoolsBase = "$githubBase\dbatools"
 $testingBase = "$githubBase\testing-dbatools"
+
+# A process started for one chunk of a recycled run takes the settings of the run that started it.
+$workerState = $null
+if ($WorkerStateFile) {
+    $workerState = Import-Clixml -Path $WorkerStateFile
+    $ConfigFilename = $workerState.ConfigFilename
+    $Config = $workerState.Config
+    $StatusUrl = $workerState.StatusUrl
+    $ContinueOnFailure = [switch]$workerState.ContinueOnFailure
+    $SkipEnvironmentTest = [switch]$workerState.SkipEnvironmentTest
+    $TestForWarnings = [switch]$workerState.TestForWarnings
+    $CheckSleepingConnections = [switch]$workerState.CheckSleepingConnections
+}
 
 $configFile = "$testingBase\$ConfigFilename"
 $logPath    = "$testingBase\logs"
@@ -41,6 +63,11 @@ $runStamp = [datetime]::Now.ToString("yyyyMMdd_HHmmss")
 # The scenario part of the file name says what was filtered: "HADR", "notHADR" or nothing.
 $scenarioTag = "$Scenario$(if ($ExcludeScenario) { "not$ExcludeScenario" })"
 $resultsFileName = "$logPath\results_$($scenarioTag)_$runStamp.txt"
+# The processes of a recycled run all write into the result file of the run, and their warnings files carry its stamp.
+if ($workerState) {
+    $runStamp = $workerState.RunStamp
+    $resultsFileName = $workerState.ResultsFileName
+}
 
 $start = Get-Date
 
@@ -78,6 +105,16 @@ function Write-RunEnd {
         return
     }
     $script:runEndWritten = $true
+    # A process of a recycled run reports to the run that started it, and that run writes the one RunEnd line.
+    if ($WorkerStateFile) {
+        # A process that dies before it has set its progress has completed nothing, not minus the files before its chunk.
+        $workerResult = [PSCustomObject]@{
+            CompletedCount = [Math]::Max(0, [int]$progressCompleted - [int]$workerState.ProgressOffset)
+            StopReason     = $Reason
+        }
+        $workerResult | Export-Clixml -Path "$WorkerStateFile.result"
+        return
+    }
     $runEndInfo = [ordered]@{
         Type            = "RunEnd"
         EndTime         = (Get-Date).ToString("yyyy-MM-dd HH:mm:ss")
@@ -191,6 +228,11 @@ if ($ReverseOrder) {
 
 $tests = $tests | Select-Object -First $NumberOfTestsToTest -Skip $NumberOfTestsToSkip
 
+# The run that started this process has already selected and ordered the test files; this process runs its chunk.
+if ($workerState) {
+    $tests = $workerState.TestPaths | ForEach-Object { Get-Item -Path $PSItem }
+}
+
 #$ProgressPreference = 'SilentlyContinue'
 #Get-Date
 #Install-DbaSqlPackage
@@ -245,10 +287,14 @@ $runStartInfo = [ordered]@{
         TestForWarnings          = [bool]$TestForWarnings
         ReverseOrder             = [bool]$ReverseOrder
         CheckSleepingConnections = [bool]$CheckSleepingConnections
+        RecycleAfter             = $RecycleAfter
         Config                   = $Config
     }
 }
-Add-ResultLine -Line ($runStartInfo | ConvertTo-Json -Compress -Depth 6)
+# A process of a recycled run adds its test files to the result file of the run, which has this line already.
+if (-not $workerState) {
+    Add-ResultLine -Line ($runStartInfo | ConvertTo-Json -Compress -Depth 6)
+}
 
 Write-Host "Writing results to $resultsFileName"
 
@@ -256,10 +302,65 @@ $progressParameter = @{ Id = Get-Random ; Activity = 'Running tests' }
 $progressTotal = $tests.Count
 $progressCompleted = 0
 $progressStart = Get-Date
+# A process of a recycled run counts on from where the run stands, so the progress and the status cover the whole run.
+if ($workerState) {
+    $progressTotal = $workerState.ProgressTotal
+    $progressCompleted = $workerState.ProgressOffset
+    $progressStart = $workerState.ProgressStart
+}
 # Reported in the progress status before the first test has measured it.
 $usedMemory = 0
 $stopReason = $null
-foreach ($test in $tests) {
+
+# A recycled run, see RecycleAfter: every chunk of test files runs in a new process of the same PowerShell edition,
+# one after another. This process waits for each of them and stops where a chunk stopped.
+$testsInThisProcess = $tests
+if (-not $workerState -and $RecycleAfter -gt 0 -and @($tests).Count -gt $RecycleAfter) {
+    $testsInThisProcess = @()
+    $allTestPaths = @($tests.FullName)
+    $workerExecutable = (Get-Process -Id $PID).Path
+    $workerStateFileName = "$logPath\worker_$runStamp.clixml"
+    for ($chunkStart = 0; $chunkStart -lt $allTestPaths.Count; $chunkStart += $RecycleAfter) {
+        $chunkEnd = [Math]::Min($chunkStart + $RecycleAfter, $allTestPaths.Count) - 1
+        $chunkState = [PSCustomObject]@{
+            TestPaths                = $allTestPaths[$chunkStart..$chunkEnd]
+            RunStamp                 = $runStamp
+            ResultsFileName          = $resultsFileName
+            ConfigFilename           = $ConfigFilename
+            Config                   = $Config
+            StatusUrl                = $StatusUrl
+            ContinueOnFailure        = [bool]$ContinueOnFailure
+            SkipEnvironmentTest      = [bool]$SkipEnvironmentTest
+            TestForWarnings          = [bool]$TestForWarnings
+            CheckSleepingConnections = [bool]$CheckSleepingConnections
+            ProgressOffset           = $chunkStart
+            ProgressTotal            = $allTestPaths.Count
+            ProgressStart            = $progressStart
+        }
+        $chunkState | Export-Clixml -Path $workerStateFileName
+        Write-Host "$((Get-Date).ToString("HH:mm:ss")) Starting a new process for the test files $($chunkStart + 1) to $($chunkEnd + 1) of $($allTestPaths.Count)"
+        & $workerExecutable -NoProfile -ExecutionPolicy Bypass -File $PSCommandPath -WorkerStateFile $workerStateFileName
+        $workerExitCode = $LASTEXITCODE
+        $workerResultFileName = "$workerStateFileName.result"
+        if (Test-Path -Path $workerResultFileName) {
+            $chunkResult = Import-Clixml -Path $workerResultFileName
+            Remove-Item -Path $workerResultFileName
+        } else {
+            $chunkResult = [PSCustomObject]@{
+                CompletedCount = 0
+                StopReason     = "the process for the test files $($chunkStart + 1) to $($chunkEnd + 1) ended without a result (exit code $workerExitCode)"
+            }
+        }
+        $progressCompleted += $chunkResult.CompletedCount
+        if ($chunkResult.StopReason) {
+            $stopReason = $chunkResult.StopReason
+            break
+        }
+    }
+    Remove-Item -Path $workerStateFileName
+}
+
+foreach ($test in $testsInThisProcess) {
     # $test = $tests[0]
 
     $progressParameter.Status = "$progressCompleted of $progressTotal tests completed ($usedMemory MB used by the last test)"
@@ -384,5 +485,7 @@ Write-Progress @progressParameter -Completed
 
 Write-RunEnd -Reason $stopReason
 
-Write-Host "Finished $progressCompleted tests in $([int]((Get-Date) - $start).TotalMinutes) minutes"
+if (-not $workerState) {
+    Write-Host "Finished $progressCompleted tests in $([int]((Get-Date) - $start).TotalMinutes) minutes"
+}
 Write-Host "Results written to $resultsFileName"

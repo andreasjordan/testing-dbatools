@@ -29,9 +29,13 @@ Write-PSFMessage -Level Host -Message 'Enabling remote DAC'
 $null = Set-DbaSpConfigure -SqlInstance $SqlInstances -Name RemoteDacConnectionsEnabled -Value $true
 
 Write-PSFMessage -Level Host -Message "Setting max server memory"
-# A host has 3 GB for three instances, so no instance may take all of it: three times 768 MB leaves Windows
-# 768 MB. The installation leaves the setting unlimited; TestEnvironment.Tests.ps1 checks the value.
-$null = Set-DbaMaxMemory -SqlInstance $SqlInstances -Max 768
+# SQL03 and SQL04 have 4 GB for three instances each, SQL01 and SQL02 2.5 GB for one failover cluster instance each
+# (two while the other node is down), so no instance may take all of it. An instance also takes 70 to 170 MB outside
+# this setting and its agent about 55 MB, so three instances with 640 MB use about 2.5 GB and leave Windows 1.5 GB.
+# With 768 MB on 3 GB, SQL03 had a median of 410 MB available during a full run (2026-12-05), and the low memory
+# notifications pushed the target of SQL03\SQL2022 down to 144 MB. The installation leaves the setting unlimited;
+# TestEnvironment.Tests.ps1 checks the value.
+$null = Set-DbaMaxMemory -SqlInstance $SqlInstances -Max 640
 
 Write-PSFMessage -Level Host -Message 'Creating master key'
 Invoke-DbaQuery -SqlInstance $SqlInstances -Query "CREATE MASTER KEY ENCRYPTION BY PASSWORD = '<StrongPassword>'"

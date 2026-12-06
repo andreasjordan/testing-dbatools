@@ -468,6 +468,15 @@ foreach ($test in $testsInThisProcess) {
     # which turns a finished run into a log that says what failed but not why.
     Add-ResultLine -Line ($resultInfo | ConvertTo-Json -Compress -Depth 6)
 
+    # A process that still has room is under no pressure to collect. On 2026-12-05 Set-DbaNetworkCertificate.Tests.ps1
+    # left 1.35 GB of garbage on the managed heap of a fresh chunk process, and it stayed there for the remaining 46
+    # files of the chunk (2.2 GB private after that file, 3.0 GB at the end of the chunk). A full collection after
+    # every file gives that memory back before the next file starts. It runs after the result line, so no file's
+    # duration includes it.
+    [System.GC]::Collect()
+    [System.GC]::WaitForPendingFinalizers()
+    [System.GC]::Collect()
+
 #    $null = Get-DbaConnectedInstance | Disconnect-DbaInstance
 #    Clear-DbaConnectionPool
 #    [System.GC]::Collect()
